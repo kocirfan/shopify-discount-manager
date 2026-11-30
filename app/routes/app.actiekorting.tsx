@@ -35,6 +35,39 @@ function parseSkuText(text: string): string[] {
   return Array.from(seen);
 }
 
+// excluded_skus metafield'ı: eski format ["SKU", ...], yeni format
+// {"skus": [...], "blockDealer": bool}. blockDealer=true iken liste actie kapalıyken de
+// geçerlidir (Mega Deal SKU'larında bayi indirimi geçici olarak engellenir).
+type SkuConfig = { skus: string[]; blockDealer: boolean };
+
+function parseSkuConfig(raw: string | null | undefined): SkuConfig {
+  if (!raw) return { skus: [], blockDealer: false };
+  try {
+    const parsed = JSON.parse(raw);
+    const list = Array.isArray(parsed) ? parsed : parsed?.skus;
+    return {
+      skus: Array.isArray(list) ? list.filter((v: unknown) => typeof v === "string") : [],
+      blockDealer: !Array.isArray(parsed) && parsed?.blockDealer === true,
+    };
+  } catch {
+    return { skus: [], blockDealer: false };
+  }
+}
+
+async function readSkuConfig(admin: any): Promise<SkuConfig> {
+  const res = await admin.graphql(`#graphql
+    query {
+      shop {
+        promoExcludedSkus: metafield(namespace: "checkout_promo", key: "excluded_skus") {
+          value
+        }
+      }
+    }
+  `);
+  const data = await res.json();
+  return parseSkuConfig(data.data?.shop?.promoExcludedSkus?.value);
+}
+
 async function getShopId(admin: any): Promise<string> {
   const res = await admin.graphql(`#graphql
     query {
@@ -73,6 +106,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
   let isActive = false;
   let excludedSkus: string[] = [];
+  let blockDealer = false;
   try {
     const res = await admin.graphql(`#graphql
       query {
@@ -88,20 +122,14 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     `);
     const data = await res.json();
     isActive = data.data?.shop?.checkoutPromoActive?.value === "true";
-    const rawSkus = data.data?.shop?.promoExcludedSkus?.value;
-    if (rawSkus) {
-      try {
-        const parsed = JSON.parse(rawSkus);
-        if (Array.isArray(parsed)) excludedSkus = parsed.filter((v) => typeof v === "string");
-      } catch {
-        // bozuksa boş göster
-      }
-    }
+    const cfg = parseSkuConfig(data.data?.shop?.promoExcludedSkus?.value);
+    excludedSkus = cfg.skus;
+    blockDealer = cfg.blockDealer;
   } catch {
     // okunamazsa kapalı göster
   }
 
-  return { isActive, excludedSkus };
+  return { isActive, excludedSkus, blockDealer };
 };
 
 export const action = async ({ request }: ActionFunctionArgs) => {
@@ -113,11 +141,44 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   if (intent === "save_skus") {
     const skus = parseSkuText((formData.get("skus") as string) || "");
     try {
-      const errors = await setShopMetafield(admin, "excluded_skus", "json", JSON.stringify(skus));
+      // Mevcut blockDealer ayarını koru
+      const { blockDealer } = await readSkuConfig(admin);
+      const errors = await setShopMetafield(
+        admin,
+        "excluded_skus",
+        "json",
+        JSON.stringify({ skus, blockDealer })
+      );
       if (errors.length > 0) {
         return { success: false, message: "Fout: " + errors[0].message, intent };
       }
       return { success: true, message: `${skus.length} SKU's opgeslagen.`, intent };
+    } catch (error: any) {
+      return { success: false, message: "Fout: " + (error?.message || String(error)), intent };
+    }
+  }
+
+  // ---- GEÇİCİ BAYİ İNDİRİMİ ENGELİ (actie kapalıyken de) ----
+  if (intent === "block_dealer_on" || intent === "block_dealer_off") {
+    const blockDealer = intent === "block_dealer_on";
+    try {
+      const { skus } = await readSkuConfig(admin);
+      const errors = await setShopMetafield(
+        admin,
+        "excluded_skus",
+        "json",
+        JSON.stringify({ skus, blockDealer })
+      );
+      if (errors.length > 0) {
+        return { success: false, message: "Fout: " + errors[0].message, intent };
+      }
+      return {
+        success: true,
+        message: blockDealer
+          ? `Dealerkorting geblokkeerd voor ${skus.length} Mega Deal SKU's.`
+          : "Blokkade opgeheven: Mega Deal SKU's krijgen weer dealerkorting (als de actie uit staat).",
+        intent,
+      };
     } catch (error: any) {
       return { success: false, message: "Fout: " + (error?.message || String(error)), intent };
     }
@@ -148,7 +209,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 };
 
 export default function ActiekortingPage() {
-  const { isActive, excludedSkus } = useLoaderData<typeof loader>();
+  const { isActive, excludedSkus, blockDealer } = useLoaderData<typeof loader>();
   const [skuText, setSkuText] = useState(excludedSkus.join("\n"));
   const parsedCount = parseSkuText(skuText).length;
   const actionData = useActionData<{ success: boolean; message: string; intent: string }>();
@@ -160,6 +221,19 @@ export default function ActiekortingPage() {
       : actionData?.intent === "deactivate" && actionData?.success
       ? false
       : isActive;
+
+  const currentlyBlocked =
+    actionData?.intent === "block_dealer_on" && actionData?.success
+      ? true
+      : actionData?.intent === "block_dealer_off" && actionData?.success
+      ? false
+      : blockDealer;
+
+  const handleToggleBlock = () => {
+    const formData = new FormData();
+    formData.append("intent", currentlyBlocked ? "block_dealer_off" : "block_dealer_on");
+    submit(formData, { method: "post" });
+  };
 
   const handleToggle = () => {
     const formData = new FormData();
@@ -231,7 +305,7 @@ export default function ActiekortingPage() {
                 Zolang de actiekorting actief is, krijgen deze SKU's géén korting:
                 geen actiekorting en ook geen dealerkorting (alsof ze de tag
                 nodiscount hebben). Als de actie uit staat, wordt deze lijst
-                genegeerd.
+                genegeerd, tenzij de dealerkorting-blokkade hieronder aan staat.
               </Text>
               <TextField
                 label="SKU's (één per regel, of gescheiden door komma's)"
@@ -243,6 +317,34 @@ export default function ActiekortingPage() {
               />
               <InlineStack gap="300">
                 <Button onClick={handleSaveSkus}>SKU-lijst opslaan</Button>
+              </InlineStack>
+            </BlockStack>
+          </Card>
+        </Layout.Section>
+
+        <Layout.Section>
+          <Card>
+            <BlockStack gap="300">
+              <InlineStack align="space-between" blockAlign="center">
+                <Text variant="headingMd" as="h2">
+                  Dealerkorting blokkeren op Mega Deals (ook na de actie)
+                </Text>
+                <Badge tone={currentlyBlocked ? "attention" : undefined}>
+                  {currentlyBlocked ? "Geblokkeerd" : "Uit"}
+                </Badge>
+              </InlineStack>
+              <Text as="p" tone="subdued">
+                {currentlyBlocked
+                  ? "De Mega Deal SKU's hierboven krijgen géén dealerkorting, ook nu de actie uit staat. Zet dit uit zodra de normale prijzen weer in Shopify staan."
+                  : "Gebruik dit tijdelijk als de actie voorbij is maar de Mega Deal prijzen nog niet terug zijn gezet, zodat dealerkorting niet bovenop de actieprijs komt."}
+              </Text>
+              <InlineStack gap="300">
+                <Button
+                  tone={currentlyBlocked ? "critical" : undefined}
+                  onClick={handleToggleBlock}
+                >
+                  {currentlyBlocked ? "Blokkade opheffen" : "Dealerkorting blokkeren"}
+                </Button>
               </InlineStack>
             </BlockStack>
           </Card>

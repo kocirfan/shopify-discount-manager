@@ -188,6 +188,31 @@ describe("actie Mega Deal SKU listesi (checkout_promo.excluded_skus)", () => {
     expect(targets(r)).toHaveLength(2);
   });
 
+  it("yeni format, actie aktif: listedeki SKU indirim almaz", () => {
+    const cfg = JSON.stringify({ skus: ["OKK30C7035"], blockDealer: false });
+    const r = run(input({ promo: "true", skus: cfg, lines: lines() }));
+    expect(targets(r)).toEqual([{ cartLine: { id: "gid://shopify/CartLine/a" } }]);
+  });
+
+  it("yeni format, actie kapalı + blockDealer=false: liste yok sayılır", () => {
+    const cfg = JSON.stringify({ skus: ["OKK30C7035"], blockDealer: false });
+    const r = run(input({ promo: "false", skus: cfg, lines: lines() }));
+    expect(targets(r)).toHaveLength(2);
+  });
+
+  it("actie kapalı + blockDealer=true: listedeki SKU bayi indirimi almaz", () => {
+    const cfg = JSON.stringify({ skus: ["OKK30C7035"], blockDealer: true });
+    const r = run(input({ promo: "false", skus: cfg, lines: lines() }));
+    expect(targets(r)).toEqual([{ cartLine: { id: "gid://shopify/CartLine/a" } }]);
+    expect(r.operations[0].productDiscountsAdd.candidates[0].value.percentage.value).toBe(25);
+  });
+
+  it("actie kapalı + blockDealer=true + guest: hiç indirim yok", () => {
+    const cfg = JSON.stringify({ skus: ["OKK30C7035"], blockDealer: true });
+    const r = run(input({ promo: "false", skus: cfg, customer: null, lines: lines() }));
+    expect(r.operations).toHaveLength(0);
+  });
+
   it("bozuk liste -> sadece normal kurallar", () => {
     const r = run(input({ promo: "true", skus: "{bozuk", lines: lines() }));
     expect(targets(r)).toHaveLength(2);

@@ -60,20 +60,38 @@ export function normalizeSku(sku: string): string {
   return sku.trim().toUpperCase();
 }
 
-// checkout_promo.excluded_skus -> Set. Bozuk / boş değer -> boş set.
-export function parsePromoExcludedSkus(raw: string | null | undefined): Set<string> {
-  const set = new Set<string>();
-  if (!raw) return set;
+// checkout_promo.excluded_skus iki formatta olabilir:
+//   - eski: ["SKU1", "SKU2"]  -> liste sadece actie aktifken geçerli
+//   - yeni: {"skus": [...], "blockDealer": true|false}
+//     blockDealer=true iken liste actie KAPALIYKEN de geçerlidir (Mega Deal fiyatları
+//     henüz normale dönmediyse bayi indirimi üst üste binmesin diye geçici engel).
+// Bozuk / boş değer -> boş set, blockDealer=false.
+export type PromoSkuConfig = { skus: Set<string>; blockDealer: boolean };
+
+export function parsePromoSkuConfig(raw: string | null | undefined): PromoSkuConfig {
+  const skus = new Set<string>();
+  let blockDealer = false;
+  if (!raw) return { skus, blockDealer };
   try {
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return set;
-    for (const v of parsed) {
-      if (typeof v === "string" && v.trim()) set.add(normalizeSku(v));
+    let list: unknown = parsed;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      list = parsed.skus;
+      blockDealer = parsed.blockDealer === true;
+    }
+    if (Array.isArray(list)) {
+      for (const v of list) {
+        if (typeof v === "string" && v.trim()) skus.add(normalizeSku(v));
+      }
     }
   } catch {
     // boş set
   }
-  return set;
+  return { skus, blockDealer };
+}
+
+export function parsePromoExcludedSkus(raw: string | null | undefined): Set<string> {
+  return parsePromoSkuConfig(raw).skus;
 }
 
 // Sıralı birleşim; float gürültüsünü önlemek için 4 haneye yuvarlanır.
@@ -133,10 +151,11 @@ export function run(input: CartLinesDiscountsGenerateRunInput): FunctionResult {
   }
 
   // Actie aktifken Mega Deal SKU'ları nodiscount gibi davranır (bayi + actie yok).
-  // Actie kapalıyken liste yok sayılır (mevcut davranış).
-  const promoExcludedSkus = promoActive
-    ? parsePromoExcludedSkus(input.shop?.promoExcludedSkus?.value)
-    : new Set<string>();
+  // Actie kapalıyken liste yok sayılır; ancak blockDealer=true ise (geçici engel)
+  // liste yine uygulanır ve bu SKU'lar bayi indirimi almaz.
+  const promoSkuConfig = parsePromoSkuConfig(input.shop?.promoExcludedSkus?.value);
+  const promoExcludedSkus =
+    promoActive || promoSkuConfig.blockDealer ? promoSkuConfig.skus : new Set<string>();
 
   const targets: ProductDiscountCandidate["targets"] = [];
 

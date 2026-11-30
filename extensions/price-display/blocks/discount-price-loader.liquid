@@ -14,12 +14,22 @@
   {% comment %}
     Actiekorting aktifken Mega Deal SKU'ları (checkout_promo.excluded_skus) nodiscount
     gibi davranır: bir varyantının SKU'su listede olan ürünlerde bayi fiyatı gösterilmez.
-    Actie kapalıyken liste yok sayılır.
+    Actie kapalıyken liste yok sayılır; ancak blockDealer=true ise (geçici bayi indirimi
+    engeli) liste yine uygulanır.
+    excluded_skus formatı: eski ["SKU", ...] veya yeni {"skus": [...], "blockDealer": bool}.
   {% endcomment %}
+  {% assign _promo_raw = shop.metafields.checkout_promo.excluded_skus.value %}
+  {% assign _promo_skus = _promo_raw %}
+  {% assign _promo_block = false %}
+  {% if _promo_raw.skus %}
+    {% assign _promo_skus = _promo_raw.skus %}
+    {% if _promo_raw.blockDealer == true %}{% assign _promo_block = true %}{% endif %}
+  {% endif %}
   {% assign _promo_on = false %}
-  {% if shop.metafields.checkout_promo.active.value == true and shop.metafields.checkout_promo.excluded_skus.value != blank %}
-    {% assign _promo_on = true %}
-    {% assign _promo_skus = shop.metafields.checkout_promo.excluded_skus.value %}
+  {% if _promo_skus != blank %}
+    {% if shop.metafields.checkout_promo.active.value == true or _promo_block %}
+      {% assign _promo_on = true %}
+    {% endif %}
   {% endif %}
   <script id="customer-discount-data" type="application/json">
     {
