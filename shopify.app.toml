@@ -39,3 +39,8 @@ redirect_urls = [
 url = "https://shopify-discount-manager.vercel.app"
 subpath = "discount-manager"
 prefix = "apps"
+
+[network_access]
+# Tema extension'ı (price-display) yalnızca mağazanın kendi origin'ine istek atar
+# (/apps/discount-manager proxy, /products/*.js, /cart) — dış kaynak yok.
+allowed_sources = []
