@@ -29,6 +29,7 @@ export default function App() {
           <s-link href="/app/deactivate-cart-transform">Cart Transform</s-link>
           <s-link href="/app/extra-charge">Extra Toeslag</s-link>
           <s-link href="/app/actiekorting">Actiekorting</s-link>
+          <s-link href="/app/pickup-dates">Afhaaldagen</s-link>
         </s-app-nav>
         <Outlet />
       </PolarisAppProvider>

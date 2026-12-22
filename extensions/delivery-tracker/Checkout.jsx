@@ -6,6 +6,7 @@
 //  - cart attribute `selected_delivery_type` = "pickup" | "shipping" yazılır
 //    (pickup-order-discount function'ı teslimat seçimi yoksa bunu kullanır)
 //  - seçilen tarih `pickup_delivery_date` attribute'üne yazılır
+//  - seçilebilir günler admin > Afhaaldagen (shop metafield pickup_settings.config) ile yönetilir
 //
 // 2025-10 öncesi `extension()` / `root.createComponent` API'si kaldırıldığı için
 // bu sürüme taşındı; davranış aynıdır.
@@ -33,10 +34,85 @@ function addDays(date, days) {
   return d;
 }
 
-function nextWeekday(date) {
-  const d = new Date(date);
-  while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() + 1);
-  return d;
+// ---- Afhaaldagen ayarları (admin: /app/pickup-dates, shop metafield pickup_settings.config) ----
+const DEFAULT_PICKUP_CONFIG = {
+  closedWeekdays: [0, 6], // 0 = pazar, 6 = cumartesi
+  minDaysAhead: 1,
+  maxDaysAhead: 30,
+  cutoffTime: '',
+  closedPeriods: [],
+};
+const WEEKDAY_NAMES = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function readPickupConfig(entries) {
+  const entry = (entries || []).find(
+    (e) => e?.metafield?.namespace === 'pickup_settings' && e?.metafield?.key === 'config',
+  );
+  if (!entry) return DEFAULT_PICKUP_CONFIG;
+  try {
+    const raw = entry.metafield.value;
+    const cfg = typeof raw === 'string' ? JSON.parse(raw) : raw || {};
+    const num = (v, fallback) => (Number.isFinite(Number(v)) ? Number(v) : fallback);
+    const closedWeekdays = Array.isArray(cfg.closedWeekdays)
+      ? cfg.closedWeekdays.map(Number).filter((d) => d >= 0 && d <= 6)
+      : DEFAULT_PICKUP_CONFIG.closedWeekdays;
+    return {
+      // Tüm günler kapalıysa güvenli varsayılana dön
+      closedWeekdays: closedWeekdays.length >= 7 ? DEFAULT_PICKUP_CONFIG.closedWeekdays : closedWeekdays,
+      minDaysAhead: Math.max(0, num(cfg.minDaysAhead, DEFAULT_PICKUP_CONFIG.minDaysAhead)),
+      maxDaysAhead: Math.max(1, num(cfg.maxDaysAhead, DEFAULT_PICKUP_CONFIG.maxDaysAhead)),
+      cutoffTime: typeof cfg.cutoffTime === 'string' ? cfg.cutoffTime : '',
+      closedPeriods: Array.isArray(cfg.closedPeriods)
+        ? cfg.closedPeriods.filter((p) => p && DATE_RE.test(p.from) && DATE_RE.test(p.to))
+        : [],
+    };
+  } catch {
+    return DEFAULT_PICKUP_CONFIG;
+  }
+}
+
+// Besteltijd geçildiyse ilk gün 1 gün kayar
+function isPastCutoff(now, cutoffTime) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(cutoffTime || '');
+  if (!m) return false;
+  return now.getHours() * 60 + now.getMinutes() >= Number(m[1]) * 60 + Number(m[2]);
+}
+
+function computeAvailability(config, now) {
+  const minDays = config.minDaysAhead + (isPastCutoff(now, config.cutoffTime) ? 1 : 0);
+  const firstDate = addDays(now, minDays);
+  const lastDate = addDays(now, Math.max(config.maxDaysAhead, minDays));
+  const first = formatDate(firstDate);
+  const last = formatDate(lastDate);
+
+  const isClosed = (date) => {
+    const s = formatDate(date);
+    if (s < first || s > last) return true;
+    if (config.closedWeekdays.includes(date.getDay())) return true;
+    return config.closedPeriods.some((p) => s >= p.from && s <= p.to);
+  };
+
+  // İlk seçilebilir gün
+  let firstAvailable = null;
+  for (let d = new Date(firstDate); formatDate(d) <= last; d = addDays(d, 1)) {
+    if (!isClosed(d)) {
+      firstAvailable = formatDate(d);
+      break;
+    }
+  }
+
+  const disallow = [
+    `--${formatDate(addDays(firstDate, -1))}`,
+    `${formatDate(addDays(lastDate, 1))}--`,
+    ...config.closedPeriods
+      .filter((p) => p.to >= first && p.from <= last)
+      .map((p) => (p.from === p.to ? p.from : `${p.from}--${p.to}`)),
+  ].join(',');
+
+  const disallowDays = config.closedWeekdays.map((d) => WEEKDAY_NAMES[d]).join(',');
+
+  return { disallow, disallowDays, firstAvailable, isClosed: (s) => isClosed(new Date(`${s}T12:00:00`)) };
 }
 
 function isPickupSelected(groups) {
@@ -61,11 +137,10 @@ function Extension() {
   // Signal: değer değiştikçe bileşen yeniden render edilir
   const isPickup = isPickupSelected(shopify.deliveryGroups.value);
 
-  const today = new Date();
-  const tomorrow = addDays(today, 1);
-  const maxDate = addDays(today, 30);
+  const config = readPickupConfig(shopify.appMetafields.value);
+  const availability = computeAvailability(config, new Date());
 
-  const [selectedDate, setSelectedDate] = useState(formatDate(nextWeekday(tomorrow)));
+  const [selectedDate, setSelectedDate] = useState(availability.firstAvailable || '');
   const lastDeliveryType = useRef(null);
   const lastSavedDate = useRef(null);
   const debounceTimer = useRef(null);
@@ -83,6 +158,13 @@ function Extension() {
   }, [isPickup]);
 
   useEffect(() => () => clearTimeout(debounceTimer.current), []);
+
+  // Ayarlar sonradan yüklenirse / seçili gün kapandıysa ilk açık güne kaydır
+  useEffect(() => {
+    if (!selectedDate || availability.isClosed(selectedDate)) {
+      setSelectedDate(availability.firstAvailable || '');
+    }
+  }, [availability.firstAvailable, availability.disallow, availability.disallowDays]);
 
   function handleDateChange(event) {
     const date = event.currentTarget.value;
@@ -107,13 +189,17 @@ function Extension() {
       <s-text type="strong">2% extra korting voor afhalen!</s-text>
       <s-heading>Afhaaldatum</s-heading>
       <s-text color="subdued">Selecteer uw gewenste afhaaldatum</s-text>
-      <s-date-picker
-        type="single"
-        value={selectedDate}
-        onChange={handleDateChange}
-        disallow={`--${formatDate(today)},${formatDate(addDays(maxDate, 1))}--`}
-        disallowDays="saturday,sunday"
-      />
+      {availability.firstAvailable ? (
+        <s-date-picker
+          type="single"
+          value={selectedDate}
+          onChange={handleDateChange}
+          disallow={availability.disallow}
+          disallowDays={availability.disallowDays}
+        />
+      ) : (
+        <s-banner tone="warning" heading="Momenteel geen afhaaldatums beschikbaar" />
+      )}
     </s-stack>
   );
 }
