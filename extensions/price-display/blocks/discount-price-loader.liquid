@@ -47,8 +47,11 @@
       {% endif %}
       "pageProductHasNoDiscount": {% if _tag_str contains 'nodiscount' or _page_megadeal %}true{% else %}false{% endif %},
       {% assign _nodiscount_handles = "" %}
+      {% assign _checked_handles = "" %}
       {% if collection %}
         {% for p in collection.products %}
+          {% unless _checked_handles == "" %}{% assign _checked_handles = _checked_handles | append: ',' %}{% endunless %}
+          {% assign _checked_handles = _checked_handles | append: p.handle %}
           {% assign _p_tags = p.tags | join: ',' | downcase %}
           {% assign _p_megadeal = false %}
           {% if _promo_on %}
@@ -67,6 +70,8 @@
       {% if search.performed %}
         {% for p in search.results %}
           {% if p.object_type != 'product' %}{% continue %}{% endif %}
+          {% unless _checked_handles == "" %}{% assign _checked_handles = _checked_handles | append: ',' %}{% endunless %}
+          {% assign _checked_handles = _checked_handles | append: p.handle %}
           {% assign _p_tags = p.tags | join: ',' | downcase %}
           {% assign _p_megadeal = false %}
           {% if _promo_on %}
@@ -82,6 +87,13 @@
         {% endfor %}
       {% endif %}
       "nodiscountHandles": {{ _nodiscount_handles | split: ',' | json }},
+      {% comment %}
+        checkedHandles: Liquid'de kontrol edilmiş kartlar. Bunların dışındaki kartlar
+        (sayfa bölümleri, "Gerelateerde producten", featured collection vb.) JS tarafında
+        /products/<handle>.js ile tags + SKU üzerinden kontrol edilir; promoSkus bunun için.
+      {% endcomment %}
+      "checkedHandles": {{ _checked_handles | split: ',' | json }},
+      "promoSkus": {% if _promo_on %}{{ _promo_skus | json }}{% else %}[]{% endif %},
       "settings": {
         "showOriginalPrice": {{ block.settings.show_original_price | json }},
         "showDiscountBadge": {{ block.settings.show_discount_badge | json }},

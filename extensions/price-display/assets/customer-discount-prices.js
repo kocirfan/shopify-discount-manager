@@ -28,10 +28,17 @@
   // dış kapsayıcı atlanır. Aksi halde compare-at varken kapsayıcının metni
   // "-2% korting €370,00 €364,00" olur ve indirim etiketi fiyat diye okunur
   // (STAPELBED90200TUV'de giriş yapmış müşteriye €1,28 gösteriliyordu).
+  //
+  // Üstü çizili compare-at fiyatı da atlanır: temanın price.liquid'inde
+  // `<s class="price-item price-item--regular">€370,00</s>` var ve selector'e uyuyor.
+  // İşlenirse kartta "€236,80 €370,00 (2% korting)" diye ikinci bir indirimli satır
+  // çıkıyor ve satış fiyatıyla üst üste biniyordu.
+  const COMPARE_AT_PARTS = 's, del, strike, .price__compare';
   function getPriceElements() {
     const selector = PRICE_SELECTORS.join(', ');
     return Array.from(document.querySelectorAll(selector))
-      .filter(el => !el.querySelector(selector));
+      .filter(el => !el.querySelector(selector))
+      .filter(el => !el.closest(COMPARE_AT_PARTS));
   }
 
   // characterData da izleniyor: bazı temalar varyant değişiminde elementi
@@ -133,14 +140,103 @@
   }
 
   let _nodiscountHandles = null;
-  function getNoDiscountHandles() {
-    if (_nodiscountHandles !== null) return _nodiscountHandles;
+  let _checkedHandles = null;
+  let _promoSkus = null;
+  function loadPageData() {
+    if (_nodiscountHandles !== null) return;
+    _nodiscountHandles = [];
+    _checkedHandles = [];
+    _promoSkus = new Set();
     const dataEl = document.getElementById('customer-discount-data');
-    if (!dataEl) { _nodiscountHandles = []; return _nodiscountHandles; }
+    if (!dataEl) return;
     try {
-      _nodiscountHandles = JSON.parse(dataEl.textContent).nodiscountHandles || [];
-    } catch (e) { _nodiscountHandles = []; }
-    return _nodiscountHandles;
+      const data = JSON.parse(dataEl.textContent);
+      _nodiscountHandles = data.nodiscountHandles || [];
+      _checkedHandles = data.checkedHandles || [];
+      (data.promoSkus || []).forEach(sku => {
+        const norm = String(sku || '').trim().toUpperCase();
+        if (norm) _promoSkus.add(norm);
+      });
+    } catch (e) {}
+  }
+
+  // Liquid'in kontrol edemediği kartlar (sayfa bölümleri, "Gerelateerde producten",
+  // featured collection vb. — `collection`/`search` dışındaki her yer) için ürün
+  // /products/<handle>.js'ten okunup nodiscount tag'i ve Mega Deal SKU'su kontrol edilir.
+  // Sonuç gelene kadar kart işlenmez (bayi fiyatı hiç görünmez), sonra yeniden taranır.
+  // Değerler: true = indirim yok, false = indirim uygulanabilir, Promise = bekleniyor.
+  const _handleStatus = new Map();
+
+  function isHandleNoDiscount(handle) {
+    loadPageData();
+    if (_nodiscountHandles.includes(handle)) return true;
+    if (_checkedHandles.includes(handle)) return false;
+    if (!_handleStatus.has(handle)) {
+      const root = (window.Shopify && window.Shopify.routes && window.Shopify.routes.root) || '/';
+      const promise = fetch(root + 'products/' + encodeURIComponent(handle) + '.js', {
+        headers: { 'Accept': 'application/json' }
+      })
+        .then(r => {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return r.json();
+        })
+        .then(product => {
+          const tags = (product.tags || []).map(t => String(t).toLowerCase());
+          const hasTag = tags.some(t => t.includes('nodiscount'));
+          const isMegaDeal = (product.variants || []).some(v => {
+            const sku = String(v.sku || '').trim().toUpperCase();
+            return sku && _promoSkus.has(sku);
+          });
+          const noDiscount = hasTag || isMegaDeal;
+          log('Kart kontrolü:', handle, '| nodiscount:', noDiscount);
+          return noDiscount;
+        })
+        .catch(err => {
+          // Kontrol edilemeyen kart: yanlışlıkla bayi fiyatı göstermektense atla.
+          logError('Ürün kontrol edilemedi, indirim uygulanmayacak:', handle, err);
+          return true;
+        })
+        .then(noDiscount => {
+          _handleStatus.set(handle, noDiscount);
+          if (!noDiscount) rescanPrices();
+          return noDiscount;
+        });
+      _handleStatus.set(handle, promise);
+    }
+    return _handleStatus.get(handle);
+  }
+
+  // Fiyat elementinin ait olduğu ürünün handle'ı. Önce temanın kart kapsayıcısındaki
+  // data-product okunur. Yoksa (örn. header'daki arama dropdown'ı) karttaki
+  // /products/<handle> linkinden çıkarılır. Aksi halde arama sonuçlarında Mega Deal
+  // ürünlere de bayi indirimi uygulanıyordu ("Kantinestoel Nina" €15,20 yerine €11,42).
+  const PRODUCT_LINK = 'a[href*="/products/"]';
+  const CARD_PARTS = 'li, [role="option"], .predictive-search__item, .card-wrapper, .product-card';
+  function getCardHandle(element) {
+    const wrapper = element.closest('[data-product]');
+    if (wrapper && wrapper.getAttribute('data-product')) return wrapper.getAttribute('data-product');
+    // Ürün sayfasının kendi fiyatı pageProductHasNoDiscount ile kontrol ediliyor
+    if (element.closest('.big-price')) return null;
+    let link = element.closest(PRODUCT_LINK);
+    if (!link) {
+      const card = element.closest(CARD_PARTS);
+      link = card && card.querySelector(PRODUCT_LINK);
+    }
+    if (!link) return null;
+    const m = (link.getAttribute('href') || '').match(/\/products\/([^/?#]+)/);
+    return m ? decodeURIComponent(m[1]) : null;
+  }
+
+  let _rescanScheduled = false;
+  function rescanPrices() {
+    if (_rescanScheduled) return;
+    _rescanScheduled = true;
+    setTimeout(() => {
+      _rescanScheduled = false;
+      if (customerDiscount && customerDiscount.discountPercentage > 0) {
+        getPriceElements().forEach(el => updatePriceElement(el, customerDiscount.discountPercentage));
+      }
+    }, 0);
   }
 
   function updatePriceElement(element, discountPercent) {
@@ -162,13 +258,19 @@
       element.removeAttribute(CONFIG.outputAttr);
     }
 
-    // Ürün kartında data-product handle'ı varsa ve nodiscount listesindeyse atla
-    const cardWrapper = element.closest('[data-product]');
-    if (cardWrapper) {
-      const handle = cardWrapper.getAttribute('data-product');
-      if (handle && getNoDiscountHandles().includes(handle)) {
-        log('nodiscount ürün kartı, atlanıyor:', handle);
-        return;
+    // Ürün kartında handle varsa ve nodiscount / Mega Deal ise atla
+    {
+      const handle = getCardHandle(element);
+      if (handle) {
+        const status = isHandleNoDiscount(handle);
+        if (status === true) {
+          log('nodiscount ürün kartı, atlanıyor:', handle);
+          return;
+        }
+        if (status !== false) {
+          log('Kart kontrol ediliyor, şimdilik atlanıyor:', handle);
+          return;
+        }
       }
     }
 
@@ -275,7 +377,10 @@
       [data-cdp-processed] {
         display: inline-flex !important;
         align-items: center;
-        flex-wrap: wrap;
+        /* wrap olursa dar kartlarda (yanında "incl. btw" olan indirimli ürün)
+           yeni fiyat ile üstü çizili fiyat alt alta kayıp üst üste biniyor */
+        flex-wrap: nowrap;
+        white-space: nowrap;
       }
     `;
     document.head.appendChild(style);
@@ -296,6 +401,7 @@
       document.querySelectorAll(PRICE_SELECTORS.join(', ')).length, 'adet');
 
     _nodiscountHandles = null; // sayfa yüklendiğinde cache'i sıfırla
+    _handleStatus.clear();
     addStyles();
     updateAllPrices();
     observeDOMChanges();
